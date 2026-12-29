@@ -1,10 +1,36 @@
 # Inkwell
 
-A Windows and Linux document workspace built with Rust, Tauri 2 and TypeScript. **Image studio** reimagines selected images in Word documents using OpenAI; **PDF optimizer** creates CMYK PDFs with adjustable ink density.
+A Windows and Linux document workspace built with Rust, Tauri 2 and TypeScript. **Traditional Paraphraser** reviews Word text offline, **Image studio** reimagines selected images using OpenAI, and **PDF optimizer** creates CMYK PDFs with adjustable ink density.
 
 ## Windows download and updates
 
 Get the setup executable from the [latest public release](https://github.com/codewithgabriel/CYMK-PDF-Converter/releases/latest). Close Inkwell and run the new installer to update the existing installation. New users can run the same installer. Updates are installed manually; there is no in-app auto-updater. Image generation requires the user's OpenAI API key in **AI settings**; the developer's `.env` is never distributed.
+
+## Traditional Paraphraser
+
+In the desktop app, choose **Traditional Paraphraser** and open a `.docx`. **Page view** shows the Word document with headings, images, and tables in context. Click a paragraph to review it in the side panel, or use **Find** and the arrows to jump between flagged paragraphs, available suggestions, and accepted edits. Red highlights indicate style findings and green marks show accepted wording. **Paragraph list** is also available for scanning text or when the page preview cannot render a document. Style findings do not establish authorship or predict a detector result.
+
+Select a paragraph and click **Suggest revision** to put proposed wording in the draft box. The result appears beside the draft, including when the rules find no safe edit. You can also type your own draft. The score compares wording with the original, and detail checks can flag changes to things like numbers and negation. Compare both texts before accepting; the page keeps the original wording until you accept the edit. The built-in rules run offline without a model or an API key.
+
+Use **Find → All paragraphs** to review without filtering by style findings. **Sentence review** appears after **Suggest revision** and shows which sentences received a structural rewrite, which received a copyedit, and which you can revise by hand. When several structural rules apply, Inkwell favors varied openings and sentence lengths while preserving the protected details. **Find → Structural rewrites** jumps to paragraphs with those drafts. **See wording changes** compares the draft with the original.
+
+Some structural rules put a result, cause, or research gap first and rebuild the rest of the sentence around it. These rules keep the original claim, figures, qualifiers, and citations. Review the wording to make sure it still expresses your intended point.
+
+The review flags technical terms and abbreviations. Suggestions can add a plain-language explanation while keeping the technical term, and spell out the first use of a known abbreviation in each paragraph. Inkwell looks for definitions in the document and uses a built-in glossary. When a meaning is uncertain, the review leaves it for you to confirm.
+
+Use **Revise all paragraphs** to apply the available offline suggestions across the open document in one pass. The app preserves your existing drafts and accepted edits, reports the paragraphs it skipped, and previews the revisions before you save a new copy with **Export DOCX**.
+
+**Use spaCy offline** is an optional English mode. spaCy checks the original sentences for clause boundaries. If a complex sentence joins two complete statements, Inkwell can give each statement its own sentence and keep the connector that links them. The built-in wording rules then refine that draft. Inkwell checks protected details and Word formatting before showing the result. After setup, both **Suggest revision** and **Revise all paragraphs** work with spaCy entirely on your computer. Inkwell uses its regular rules when spaCy finds no suitable edit, is unavailable, or its draft fails validation.
+
+Install spaCy 3.8 and the English 3.8.0 model in a Python environment, then launch Inkwell with that environment active. A one-time installation needs internet access.
+
+```sh
+python -m pip install "spacy>=3.8,<3.9" "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl"
+```
+
+If Inkwell starts from a launcher outside that environment, set `INKWELL_SPACY_PYTHON` to the full path of its Python executable and restart Inkwell. On Linux the default executable is `python3`, and on Windows it is `python`.
+
+Export creates a new Word document with only your accepted paragraphs changed. It retains the original styles, font settings, paragraph properties, margins, alignment, images, and package contents. In a mixed-format paragraph, a revision must stay within one consistently formatted span; this keeps neighbouring bold, italic, and other styling on the original text. Word fields, links, and other complex content can still be read-only. Page view approximates Word's pagination, and text changes can affect wrapping. Headers and footnotes stay unchanged, and review highlights never become part of the exported file.
 
 ## Word image studio
 

@@ -1,4 +1,4 @@
-//! Read a DOCX as an OPC package and replace individual picture occurrences.
+//! Read a DOCX as an OPC package and edit individual pictures or paragraphs.
 //! Unchanged ZIP members are raw-copied: document formatting is never rebuilt.
 use base64::{engine::general_purpose::STANDARD, Engine};
 use roxmltree::{Document, Node};
@@ -11,6 +11,9 @@ use std::{
     path::{Path, PathBuf},
 };
 use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
+
+mod paragraphs;
+pub use paragraphs::TextParagraph;
 
 const MAX_FILE: u64 = 80 * 1024 * 1024;
 const MAX_EXPANDED: u64 = 256 * 1024 * 1024;
@@ -154,6 +157,15 @@ fn inspect_image(data: &[u8]) -> Result<(u32, u32, &'static str), String> {
 
 impl DocxPackage {
     pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_with_pictures(path, true)
+    }
+
+    /// Open a DOCX for local paragraph editing without decoding its pictures.
+    pub fn open_text(path: &Path) -> Result<Self, String> {
+        Self::open_with_pictures(path, false)
+    }
+
+    fn open_with_pictures(path: &Path, pictures: bool) -> Result<Self, String> {
         if !path
             .extension()
             .is_some_and(|x| x.eq_ignore_ascii_case("docx"))
@@ -166,10 +178,18 @@ impl DocxPackage {
             return Err("Choose a DOCX smaller than 80 MB.".into());
         }
         let bytes = fs::read(path).map_err(|_| "Cannot read the document.".to_string())?;
-        Self::from_bytes(path.to_path_buf(), bytes)
+        Self::from_bytes_with_pictures(path.to_path_buf(), bytes, pictures)
     }
 
     pub fn from_bytes(original: PathBuf, bytes: Vec<u8>) -> Result<Self, String> {
+        Self::from_bytes_with_pictures(original, bytes, true)
+    }
+
+    fn from_bytes_with_pictures(
+        original: PathBuf,
+        bytes: Vec<u8>,
+        load_pictures: bool,
+    ) -> Result<Self, String> {
         if bytes.len() as u64 > MAX_FILE {
             return Err("Choose a DOCX smaller than 80 MB.".into());
         }
@@ -237,6 +257,9 @@ impl DocxPackage {
                 format!("<Relationships xmlns=\"{REL_NS}\"/>").into_bytes()
             };
             let rel_doc = parse(xml(&relationships)?)?;
+            if !load_pictures {
+                continue;
+            }
             let paragraphs: Vec<_> = document
                 .descendants()
                 .filter(|n| n.has_tag_name((W, "p")))
@@ -364,6 +387,25 @@ impl DocxPackage {
         path: &Path,
         replacements: &BTreeMap<String, Vec<u8>>,
     ) -> Result<Exported, String> {
+        self.validate_export_path(path)?;
+        for (id, data) in replacements {
+            if !self.pictures.iter().any(|p| p.id == *id && p.supported) {
+                return Err("An image replacement does not belong to this document.".into());
+            }
+            let (_, _, mime) = inspect_image(data)?;
+            if mime != "image/png" {
+                return Err("Generated replacements must be PNG images.".into());
+            }
+        }
+        let edits = replacements
+            .iter()
+            .map(|(id, bytes)| (id.clone(), Some(bytes.clone())))
+            .collect();
+        let output = self.rewrite(&edits, false)?;
+        save_export(path, &output, replacements.len())
+    }
+
+    fn validate_export_path(&self, path: &Path) -> Result<(), String> {
         if !path
             .extension()
             .is_some_and(|x| x.eq_ignore_ascii_case("docx"))
@@ -390,37 +432,7 @@ impl DocxPackage {
                 let _ = (a, b);
             }
         }
-        for (id, data) in replacements {
-            if !self.pictures.iter().any(|p| p.id == *id && p.supported) {
-                return Err("An image replacement does not belong to this document.".into());
-            }
-            let (_, _, mime) = inspect_image(data)?;
-            if mime != "image/png" {
-                return Err("Generated replacements must be PNG images.".into());
-            }
-        }
-        let edits = replacements
-            .iter()
-            .map(|(id, bytes)| (id.clone(), Some(bytes.clone())))
-            .collect();
-        let output = self.rewrite(&edits, false)?;
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let mut tmp = tempfile::NamedTempFile::new_in(parent)
-            .map_err(|_| "Cannot write to this folder.".to_string())?;
-        tmp.write_all(&output)
-            .and_then(|_| tmp.as_file().sync_all())
-            .map_err(|_| "Cannot save the DOCX. Check free disk space.".to_string())?;
-        tmp.persist(path).map_err(|_| {
-            "Cannot replace the destination file. Close it in Word and try again.".to_string()
-        })?;
-        Ok(Exported {
-            path: path.display().to_string(),
-            bytes: output.len() as u64,
-            replacements: replacements.len(),
-        })
+        Ok(())
     }
 
     fn rewrite(
@@ -510,54 +522,91 @@ impl DocxPackage {
         }
         // Never load external resources in the preview. This does not change the export.
         if preview {
-            let rel_names: Vec<_> = archive
-                .file_names()
-                .filter(|n| n.ends_with(".rels"))
-                .map(str::to_string)
-                .collect();
-            for name in rel_names {
-                let raw = match modified.get(&name) {
-                    Some(x) => x.clone(),
-                    None => part_bytes(&mut archive, &name)?,
-                };
-                let mut text = xml(&raw)?.to_string();
-                let doc = parse(&text)?;
-                let mut ranges: Vec<_> = doc
-                    .descendants()
-                    .filter(|n| n.attribute("TargetMode") == Some("External"))
-                    .map(|n| n.range())
-                    .collect();
-                ranges.sort_by_key(|r| std::cmp::Reverse(r.start));
-                for range in ranges {
-                    text.replace_range(range, "");
-                }
-                modified.insert(name, text.into_bytes());
-            }
+            remove_external_relationships(&mut archive, &mut modified)?;
         }
-        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-        let options =
-            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        for i in 0..archive.len() {
-            let entry = archive
-                .by_index(i)
-                .map_err(|_| "Invalid DOCX archive.".to_string())?;
-            if let Some(data) = modified.remove(entry.name()) {
-                writer
-                    .start_file(entry.name(), options)
-                    .map_err(|e| e.to_string())?;
-                writer.write_all(&data).map_err(|e| e.to_string())?;
-            } else {
-                writer.raw_copy_file(entry).map_err(|e| e.to_string())?;
-            }
+        rewrite_archive(archive, modified)
+    }
+}
+
+fn remove_external_relationships(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    modified: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<(), String> {
+    let rel_names: Vec<_> = archive
+        .file_names()
+        .filter(|n| n.ends_with(".rels"))
+        .map(str::to_string)
+        .collect();
+    for name in rel_names {
+        let raw = match modified.get(&name) {
+            Some(x) => x.clone(),
+            None => part_bytes(archive, &name)?,
+        };
+        let mut text = xml(&raw)?.to_string();
+        let doc = parse(&text)?;
+        let mut ranges: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.attribute("TargetMode") == Some("External"))
+            .map(|n| n.range())
+            .collect();
+        if ranges.is_empty() {
+            continue;
         }
-        for (name, data) in modified {
+        ranges.sort_by_key(|r| std::cmp::Reverse(r.start));
+        for range in ranges {
+            text.replace_range(range, "");
+        }
+        modified.insert(name, text.into_bytes());
+    }
+    Ok(())
+}
+
+fn rewrite_archive(
+    mut archive: ZipArchive<Cursor<&[u8]>>,
+    mut modified: BTreeMap<String, Vec<u8>>,
+) -> Result<Vec<u8>, String> {
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|_| "Invalid DOCX archive.".to_string())?;
+        if let Some(data) = modified.remove(entry.name()) {
             writer
-                .start_file(name, options)
+                .start_file(entry.name(), options)
                 .map_err(|e| e.to_string())?;
             writer.write_all(&data).map_err(|e| e.to_string())?;
+        } else {
+            writer.raw_copy_file(entry).map_err(|e| e.to_string())?;
         }
-        Ok(writer.finish().map_err(|e| e.to_string())?.into_inner())
     }
+    for (name, data) in modified {
+        writer
+            .start_file(name, options)
+            .map_err(|e| e.to_string())?;
+        writer.write_all(&data).map_err(|e| e.to_string())?;
+    }
+    Ok(writer.finish().map_err(|e| e.to_string())?.into_inner())
+}
+
+fn save_export(path: &Path, output: &[u8], replacements: usize) -> Result<Exported, String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|_| "Cannot write to this folder.".to_string())?;
+    tmp.write_all(output)
+        .and_then(|_| tmp.as_file().sync_all())
+        .map_err(|_| "Cannot save the DOCX. Check free disk space.".to_string())?;
+    tmp.persist(path).map_err(|_| {
+        "Cannot replace the destination file. Close it in Word and try again.".to_string()
+    })?;
+    Ok(Exported {
+        path: path.display().to_string(),
+        bytes: output.len() as u64,
+        replacements,
+    })
 }
 
 fn escape_xml(text: &str) -> String {

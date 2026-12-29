@@ -1,5 +1,7 @@
 use lopdf::Document;
 pub mod docx;
+pub mod paraphrase;
+pub mod paraphrase_session;
 pub mod studio;
 use serde::Serialize;
 use std::{fs::File, io::Read, path::Path, process::Command};
